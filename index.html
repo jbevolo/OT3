@@ -465,23 +465,42 @@
         // --- CONFIGURACIÓN SUPABASE ---
         /**
          * URL del proyecto Supabase.
+         * VALOR DE EJEMPLO. Reemplazar antes de desplegar a producción.
+         * Puede inyectarse vía window.__SUPABASE_CONFIG__ en el HTML de despliegue.
          * @constant {string}
          */
-        const SUPABASE_URL = 'https://ipddfmlhcsivjpkqsmcc.supabase.co';
+        const SUPABASE_URL = 'https://TU_PROYECTO.supabase.co';
 
         /**
          * Clave pública (anon) de Supabase.
+         * VALOR DE EJEMPLO. Reemplazar antes de desplegar a producción.
          * Segura para exposición en frontend (RLS protege los datos).
+         * No commitear valores reales en este archivo.
          * @constant {string}
          */
-        const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImlwZGRmbWxoY3Npdmpwa3FzbWNjIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzg2NzI4MDAsImV4cCI6MjA5NDI0ODgwMH0.3UfVW1WUtpV31Kb5Ay4p0IcCSB4SIiATS3LJNL0Bqg8';
-        
+        const SUPABASE_ANON_KEY = 'TU_CLAVE_ANON_AQUI';
+
+        /**
+         * Carga la configuración de Supabase. Prioridad:
+         * 1) window.__SUPABASE_CONFIG__ (inyectada en el despliegue, sin build step)
+         * 2) Constantes de fallback definidas arriba (solo para desarrollo/local)
+         * @returns {{url: string, anonKey: string}}
+         */
+        function loadSupabaseConfig() {
+            const injected = window.__SUPABASE_CONFIG__;
+            if (injected && injected.url && injected.anonKey) {
+                return { url: injected.url, anonKey: injected.anonKey };
+            }
+            return { url: SUPABASE_URL, anonKey: SUPABASE_ANON_KEY };
+        }
+
         /**
          * Cliente de Supabase inicializado.
          * @type {SupabaseClient}
          */
         const { createClient } = window.supabase;
-        const supabaseClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+        const { url: SUPABASE_URL_RESOLVED, anonKey: SUPABASE_ANON_KEY_RESOLVED } = loadSupabaseConfig();
+        const supabaseClient = createClient(SUPABASE_URL_RESOLVED, SUPABASE_ANON_KEY_RESOLVED);
 
         // --- VARIABLES DE ESTADO ---
 
@@ -1165,8 +1184,38 @@
          * @param {Event} e - Evento submit del formulario
          * @returns {Promise<void>}
          */
+        /**
+         * Valida los campos del formulario de nueva orden antes de enviar.
+         * @returns {string|null} Mensaje de error si falla, null si es válido.
+         */
+        function validateOrderForm() {
+            const fecha = document.getElementById('fecha').value.trim();
+            const nombre = document.getElementById('nombre').value.trim();
+            const telefono = document.getElementById('telefono').value.trim();
+            const vehiculo = document.getElementById('vehiculo').value.trim();
+            const dominio = document.getElementById('dominio').value.trim();
+            const novedades = document.getElementById('novedades').value.trim();
+
+            if (!fecha) return 'La fecha es obligatoria.';
+            if (!nombre || nombre.length < 2) return 'El nombre del cliente es obligatorio (mínimo 2 caracteres).';
+            if (telefono && !/^[\d\s\+\(\)-]{3,20}$/.test(telefono)) return 'El teléfono tiene un formato inválido.';
+            if (!vehiculo) return 'El vehículo es obligatorio.';
+            if (!dominio) return 'El dominio (patente) es obligatorio.';
+            if (!/^[\w\s\-]+$/.test(dominio)) return 'El dominio solo puede contener letras, números, espacios y guiones.';
+            if (!novedades) return 'Las novedades / trabajos a realizar son obligatorios.';
+
+            return null;
+        }
+
         workOrderForm.addEventListener('submit', async (e) => {
             e.preventDefault();
+
+            const validationError = validateOrderForm();
+            if (validationError) {
+                showNotification(validationError);
+                return;
+            }
+
             const saveBtn = document.getElementById('save-btn');
             saveBtn.disabled = true;
             saveBtn.innerHTML = `<i class="fas fa-spinner fa-spin mr-2"></i> Guardando...`;
@@ -1237,11 +1286,60 @@
          * @param {number} num - Número de orden (para mostrar en confirmación)
          * @returns {Promise<void>}
          */
+        /**
+         * Elimina una orden de trabajo y sus fotos asociadas de Supabase Storage.
+         * Flujo: 1) Obtiene las URLs de fotos de la orden, 2) Borra cada foto de Storage,
+         * 3) Borra la fila de work_orders. Todo dentro de la confirmación del usuario.
+         * @async
+         * @function deleteOrder
+         * @param {string} id - UUID de la orden en Supabase
+         * @param {number} num - Número de orden (para mostrar en confirmación)
+         * @returns {Promise<void>}
+         */
         async function deleteOrder(id, num) {
-            showNotification(`¿Eliminar orden #${num} de la nube?`, true, async () => {
-                const { error } = await supabaseClient.from('work_orders').delete().eq('id', id);
-                if (error) showNotification("Error al eliminar.");
-                else fetchOrders();
+            showNotification(`¿Eliminar orden #${num} de la nube? Esta acción borra la orden y sus fotos permanentemente.`, true, async () => {
+                try {
+                    // 1. Obtener fotos de la orden para borrarlas de Storage
+                    const { data: order, error: fetchError } = await supabaseClient
+                        .from('work_orders')
+                        .select('fotos')
+                        .eq('id', id)
+                        .single();
+                    
+                    if (fetchError) throw fetchError;
+
+                    // 2. Borrar cada foto de Supabase Storage
+                    if (order.fotos && Array.isArray(order.fotos) && order.fotos.length > 0) {
+                        const paths = order.fotos
+                            .map(url => {
+                                const parts = String(url).split('/photos/');
+                                return parts.length > 1 ? decodeURIComponent(parts[1]) : null;
+                            })
+                            .filter(Boolean);
+                        
+                        if (paths.length > 0) {
+                            const { error: storageError } = await supabaseClient.storage
+                                .from('photos')
+                                .remove(paths);
+                            if (storageError) {
+                                console.error("Error borrando fotos de Storage:", storageError);
+                                showNotification("Orden eliminada, pero algunas fotos no se pudieron borrar de Storage.");
+                                fetchOrders();
+                                return;
+                            }
+                        }
+                    }
+
+                    // 3. Borrar la orden de la base de datos
+                    const { error } = await supabaseClient.from('work_orders').delete().eq('id', id);
+                    if (error) throw error;
+
+                    showNotification("Orden y fotos eliminadas correctamente.");
+                    fetchOrders();
+                } catch (err) {
+                    console.error(err);
+                    showNotification("Error al eliminar: " + err.message);
+                }
             });
         }
 
@@ -1522,10 +1620,22 @@
                     if (dbError) throw dbError;
 
                     // 3. Borrar del Storage (opcional pero recomendado)
+                    // Se extrae el path del objeto de forma robusta desde la URL pública de Supabase Storage.
                     try {
-                        const pathParts = photoUrl.split('/photos/')[1];
-                        if (pathParts) {
-                            const filePath = decodeURIComponent(pathParts);
+                        let filePath = null;
+                        try {
+                            const url = new URL(photoUrl);
+                            // Ruta esperada: /storage/v1/object/public/photos/<path>
+                            const match = url.pathname.match(/^\/storage\/v1\/object\/public\/photos\/(.+)$/);
+                            if (match) filePath = decodeURIComponent(match[1]);
+                        } catch (_) {
+                            // new URL falla con strings no válidas; se intenta fallback
+                        }
+                        if (!filePath) {
+                            const parts = String(photoUrl).split('/photos/');
+                            if (parts.length > 1) filePath = decodeURIComponent(parts[1]);
+                        }
+                        if (filePath) {
                             await supabaseClient.storage.from('photos').remove([filePath]);
                         }
                     } catch (storageErr) {
