@@ -1800,12 +1800,9 @@
             publicContainer.classList.remove('hidden');
             
             try {
-                // Consultar la orden a Supabase por ID
+                // Consultar la orden vía RPC SECURITY DEFINER (lectura anónima limitada por id)
                 const { data: order, error } = await supabaseClient
-                    .from('work_orders')
-                    .select('*')
-                    .eq('id', orderId)
-                    .single();
+                    .rpc('get_public_order', { p_id: orderId });
                 
                 if (error) throw error;
                 
